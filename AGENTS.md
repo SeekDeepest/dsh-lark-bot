@@ -331,6 +331,16 @@ scan instead of a manual trip to the console.
   `consumeQuestionTextAnswer` refuse to guess when one chat holds two live prompts: they
   say how many are waiting and point at the cards, because a typed `1` cannot say which
   one it means while a button can.
+- **A task boundary is a session boundary, and it is persisted.** `/task`, `/list` and
+  `/use` operate on the `tasks` array in the channel state file, not on the live agent
+  list: a task you cannot get back to after a restart is not a boundary, it is a leak.
+  Title each entry from what the host actually settled on (`sessionTitleOf`), because the
+  list must show the same name the session list does.
+- **The idle split never cuts a live turn.** `shouldIdleSplit` takes a `busy` flag and
+  `handleInboundEvent` passes the current agent's status: splitting while a turn runs
+  would orphan the answer already streaming into the old session. The clock is
+  `lastActivityAt` in the state file, restored on start — a process-local clock would
+  make every restart look like fresh activity and silently disable the feature.
 
 ## 9. How this differs from other Feishu plugins (tell the user if they ask)
 

@@ -106,6 +106,9 @@ export const Config = z.object({
     .description('answer: the chat decides the forwarded prompt. notify: send one message that it is waiting and leave the decision to the session\'s own surface.'),
   watchWaitForGui: z.boolean().default(true)
     .description('Forwarded prompts stay answerable in the session that raised them, and the first answer wins. false stops offering the prompt to the session once the chat has it.'),
+  idleNewSessionHours: z.number().default(0)
+    .description('Start a new session when the chat comes back after this many quiet hours, so a new task does not inherit yesterday\'s context. 0 keeps one conversation until /new or /task.'),
+  taskHistoryLimit: z.number().default(10).description('How many task sessions /list shows and /use can switch back to.'),
   thinking: z.boolean().default(true).description('Show the native thinking process (reasoning and tool calls) during a turn.'),
   thinkingHidden: z.boolean().default(false).description('Hide the thinking process once the turn finishes.'),
   reactions: z.boolean().default(true).description('Acknowledge an inbound message with a reaction while the turn runs.'),
@@ -2546,7 +2549,12 @@ function loadSeenEvents(config) {
 }
 
 function persistSeenEvents(config, seen) {
-  return writeChannelState(config, { seenEvents: [...seen].slice(-SEEN_EVENTS_LIMIT) })
+  // `lastActivityAt` rides along: it is the same write, and the idle split needs
+  // it to survive a restart (see idleNewSessionHours).
+  return writeChannelState(config, {
+    seenEvents: [...seen].slice(-SEEN_EVENTS_LIMIT),
+    lastActivityAt: Date.now(),
+  })
 }
 
 /**
@@ -2691,11 +2699,154 @@ async function sendChannelText(config, chatId, text, signal) {
 }
 
 /**
+ * Task sessions: every session this channel opened, newest first, with the title
+ * it was created under. `/list` reads it, `/use` switches back into one, `/task`
+ * appends to it, and the idle split keeps it current.
+ *
+ * It lives in the channel state file next to `sessionId`, so a restart keeps the
+ * list: a task you cannot get back to is not a task boundary, it is a leak.
+ */
+const TASK_HISTORY_CAP = 30
+
+function loadTasks(config) {
+  try {
+    const stored = readChannelState(config).tasks
+    if (!Array.isArray(stored)) return []
+    return stored
+      .filter((item) => item && typeof item.id === 'string' && item.id)
+      .map((item) => ({ id: item.id, title: String(item.title ?? ''), at: Number(item.at ?? 0) }))
+  } catch {
+    return []
+  }
+}
+
+/** Remember (or refresh) one task session; newest first, oldest dropped. */
+export function rememberTask(config, sessionId, title) {
+  const id = String(sessionId ?? '').trim()
+  if (!id) return loadTasks(config)
+  const rest = loadTasks(config).filter((item) => item.id !== id)
+  const next = [{ id, title: String(title ?? '').trim(), at: Date.now() }, ...rest].slice(0, TASK_HISTORY_CAP)
+  writeChannelState(config, { tasks: next })
+  return next
+}
+
+/** The task's own title, for the "previous task" line in a notice. */
+function taskTitleOf(config, sessionId) {
+  const id = String(sessionId ?? '').trim()
+  return loadTasks(config).find((item) => item.id === id)?.title ?? ''
+}
+
+/** `刚刚` / `12 分钟前` / `3 小时前` / `2 天前`. */
+export function relativeTime(at, now = Date.now()) {
+  if (!(Number(at) > 0)) return '时间未知'
+  const ms = Math.max(0, Number(now) - Number(at))
+  if (ms < 60_000) return '刚刚'
+  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)} 分钟前`
+  if (ms < 86_400_000) return `${Math.floor(ms / 3_600_000)} 小时前`
+  return `${Math.floor(ms / 86_400_000)} 天前`
+}
+
+/** Body of `/list`. `●` marks the session the chat is talking to right now. */
+export function taskListText(tasks, currentId, limit = 10) {
+  const list = Array.isArray(tasks) ? tasks : []
+  if (list.length === 0) {
+    return '还没有任务记录。发 /task <标题> 开一个，或直接说话——第一条消息会自动开第一个会话。'
+  }
+  const cap = Math.max(1, Math.min(Number(limit) || 10, TASK_HISTORY_CAP))
+  const shown = list.slice(0, cap)
+  const lines = shown.map((item, index) => {
+    const mark = item.id === currentId ? '●' : '○'
+    const title = String(item.title ?? '').trim() || '(未命名)'
+    return `${index + 1}. ${mark} ${title} · ${relativeTime(item.at)}`
+  })
+  const rest = list.length - shown.length
+  return [
+    '任务会话（● 当前；/use 序号 切回）：',
+    ...lines,
+    ...(rest > 0 ? [`…还有 ${rest} 个更早的，只能切到上面这些。`] : []),
+  ].join('\n')
+}
+
+/** `/use 3` → 2; -1 when the argument is not a number or out of range. */
+export function parseTaskIndex(text, count) {
+  const match = /^#?(\d{1,3})$/.exec(String(text ?? '').trim())
+  if (!match) return -1
+  const index = Number(match[1]) - 1
+  const size = Math.max(0, Number(count) || 0)
+  return index >= 0 && index < size ? index : -1
+}
+
+/**
+ * Whether the chat has been quiet long enough that the next message belongs to a
+ * new task. `busy` suppresses it: a turn in flight means the conversation is
+ * live, and splitting it would orphan the answer already on its way.
+ */
+export function shouldIdleSplit(config, { lastAt, now = Date.now(), hasSession = true, busy = false } = {}) {
+  const hours = Number(config?.idleNewSessionHours ?? 0)
+  const since = Number(lastAt ?? 0)
+  if (!(hours > 0) || !hasSession || busy) return false
+  if (!(since > 0)) return false
+  return Number(now) - since >= hours * 3_600_000
+}
+
+/** Title the host currently shows for a session, or '' when it has none yet. */
+function sessionTitleOf(ctx, session) {
+  try {
+    return String(ctx?.get?.('sessionTitle')?.get?.(session)?.title ?? '').trim()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Switch the chat back into an existing session (`/use`).
+ * A session that is not live is resumed; the previous agent is handed back once
+ * it is idle, exactly like the `/new` path.
+ */
+async function switchToSession(ctx, config, { chatId, senderId, sessionId }) {
+  const live = ctx.agents?.get?.(sessionId)
+  let handle
+  if (live) {
+    handle = ownedHandle?.agent === live ? ownedHandle : { agent: live, dispose: () => {} }
+  } else {
+    const composition = await presetCompositionFor(ctx, config, sessionId)
+    try {
+      handle = await ctx.agents.resume({
+        resumeSessionId: sessionId,
+        agentOptions: agentOptionsFor(ctx),
+        setup: composition.setup,
+      })
+    } catch (error) {
+      logInbound(config, { event: 'session', result: 'switch-failed', sessionId, reason: errorText(error), chatId })
+      return { ok: false, reason: errorText(error) }
+    }
+  }
+  applyPermissionPreset(ctx, config, handle.agent)
+  const previous = ownedHandle
+  ownedHandle = handle
+  writeChannelState(config, { sessionId })
+  invalidateActiveSession()
+  lastInboundAt = Date.now()
+  rememberChat(config, sessionId, { chatId, senderId })
+  if (previous && previous !== handle && (await isAgentIdle(previous.agent))) {
+    void Promise.resolve(previous.dispose()).catch(() => {})
+  }
+  await attachToFeishuWorkspace(ctx, config, sessionId)
+  const title = sessionTitleOf(ctx, handle.agent.session) || taskTitleOf(config, sessionId)
+  rememberTask(config, sessionId, title)
+  logInbound(config, { event: 'session', result: 'switched', sessionId, via: '/use', senderId, chatId })
+  return { ok: true, title }
+}
+
+/**
  * Create a brand-new conversation and make it the channel's current one.
  * `/new` survives restarts because the id lands in `stateFile`; the previous
  * plugin-owned agent is handed back as soon as it is idle.
+ *
+ * `title` names the session up front (`/task <标题>`); `via` says what asked for
+ * it (`new`, `task`, `idle`, `bootstrap`) so the log can tell them apart.
  */
-async function switchToNewSession(ctx, config, { chatId, senderId, firstMessage }) {
+async function switchToNewSession(ctx, config, { chatId, senderId, firstMessage, title = '', via = 'new' }) {
   const sessionId = `session-${randomUUID()}`
   const cwd = createCwdFor(config)
   const composition = await presetCompositionFor(ctx, config, undefined)
@@ -2718,6 +2869,9 @@ async function switchToNewSession(ctx, config, { chatId, senderId, firstMessage 
   // Publish it under the Feishu workspace once it can be named (see below); an
   // unnamed row in the list is worse than a one-second delay.
   applyPermissionPreset(ctx, config, handle.agent)
+  // Listed right away: a task that only appears after its first message would be
+  // missing from `/list` exactly when the user wants to go back to it.
+  rememberTask(config, sessionId, title)
 
   const previous = ownedHandle
   ownedHandle = handle
@@ -2727,7 +2881,7 @@ async function switchToNewSession(ctx, config, { chatId, senderId, firstMessage 
   if (previous && previous !== handle && (await isAgentIdle(previous.agent))) {
     void Promise.resolve(previous.dispose()).catch(() => {})
   }
-  logInbound(config, { event: 'session', result: 'switched', sessionId, cwd, via: '/new', senderId, chatId })
+  logInbound(config, { event: 'session', result: 'switched', sessionId, cwd, via, senderId, chatId })
 
   if (firstMessage) {
     try {
@@ -2752,6 +2906,9 @@ async function switchToNewSession(ctx, config, { chatId, senderId, firstMessage 
     } catch (error) {
       warnTo(ctx, `session title failed: ${errorText(error)}`)
     }
+    // Record the title the host settled on, not the text we asked for: `/list` is
+    // the only way back to a task, so it must show the name the user will see.
+    rememberTask(config, sessionId, sessionTitleOf(ctx, handle.agent.session) || title || firstMessage.slice(0, 40))
     await attachToFeishuWorkspace(ctx, config, sessionId)
     return
   }
@@ -2765,9 +2922,13 @@ async function switchToNewSession(ctx, config, { chatId, senderId, firstMessage 
   } catch (error) {
     warnTo(ctx, `session title failed: ${errorText(error)}`)
   }
+  const named = sessionTitleOf(ctx, handle.agent.session) || title
+  rememberTask(config, sessionId, named)
   if (config.notifyOnNew === false) return
   try {
-    await sendChannelText(config, chatId, `已开新会话 ${sessionId}，接下来发消息都会进入这段对话。`)
+    await sendChannelText(config, chatId, named
+      ? `已开新任务「${named}」：${sessionId}\n接下来发消息都会进入这个会话；/list 可以看所有任务。`
+      : `已开新会话 ${sessionId}，接下来发消息都会进入这段对话。`)
   } catch (error) {
     warnTo(ctx, `new-session confirmation failed: ${errorText(error)}`)
     logInbound(config, { event: 'session', result: 'confirm-failed', reason: errorText(error), sessionId, chatId })
@@ -2787,6 +2948,9 @@ const HELP_TEXT = [
   '/status — 当前会话、工作区、权限与入站状态',
   '/why — 这一轮在做什么、是否正常（一句话）',
   '/new [内容] — 开一段新会话（带内容则作为第一条消息）',
+  '/task [标题] — 开一个新任务会话（标题会立即生效）',
+  '/list — 列出最近的任务会话（● 当前）',
+  '/use N — 切回第 N 个任务会话，之后的消息进那里',
   '/rename <标题> — 给当前会话改名',
   '/stop — 中断进行中的回合',
   '/model — 看当前模型与可用模型；/model provider/model 切换',
@@ -2957,6 +3121,9 @@ export async function statusText(ctx, config, chatId) {
     `转发：${config.watchAllSessions === true
       ? `开启（${config.watchMode === 'notify' ? '只通知' : '可直接裁决'} · ${config.watchWaitForGui === false ? '桌面端不再应答' : '桌面端也可答'}）`
       : '关闭'}`,
+    `任务：${loadTasks(config).length} 个${Number(config.idleNewSessionHours) > 0
+      ? ` · 静默 ${Number(config.idleNewSessionHours)} 小时自动新开`
+      : ' · 静默切分关闭'}（/list）`,
     `提供方：${provider().id}`,
     ...(updateNotice(versionState) ? [updateNotice(versionState)] : []),
     `补拉：${config.reconcile === false
@@ -3043,9 +3210,50 @@ export async function handleSlashCommand(ctx, config, { name, args, chatId, send
     }
 
     case 'new':
-      await switchToNewSession(ctx, config, { chatId, senderId, firstMessage: args })
+      await switchToNewSession(ctx, config, { chatId, senderId, firstMessage: args, via: 'new' })
       log('new', { firstMessage: args ? 'yes' : 'no' })
       return true
+
+    case 'task':
+      // A task is a session with a name the user chose: `/task 报销单据` opens it
+      // and titles it in one step, so the list stays readable without /rename.
+      await switchToNewSession(ctx, config, { chatId, senderId, firstMessage: '', title: args, via: 'task' })
+      log('task', { title: args || '(none)' })
+      return true
+
+    case 'list':
+    case 'tasks':
+    case 'sessions': {
+      const tasks = loadTasks(config)
+      await reply(taskListText(tasks, currentSessionId(config), config.taskHistoryLimit))
+      log('list', { count: tasks.length })
+      return true
+    }
+
+    case 'use': {
+      const tasks = loadTasks(config)
+      const cap = Math.min(tasks.length, Number(config.taskHistoryLimit) || 10)
+      const index = parseTaskIndex(args, cap)
+      if (index < 0) {
+        await reply(tasks.length === 0
+          ? '还没有任务记录。发 /task <标题> 开一个。'
+          : `用法：/use 序号（1–${Math.max(1, cap)}）。先发 /list 看列表。`)
+        log('use', { reason: 'bad-index' })
+        return true
+      }
+      const target = tasks[index]
+      if (target.id === currentSessionId(config)) {
+        await reply(`已经在这个任务里了：${target.title || '(未命名)'}`)
+        log('use', { reason: 'same' })
+        return true
+      }
+      const switched = await switchToSession(ctx, config, { chatId, senderId, sessionId: target.id })
+      await reply(switched.ok
+        ? `已切回「${switched.title || target.title || '(未命名)'}」。接下来的消息进这个会话。`
+        : `切回失败：${switched.reason}\n那个会话可能正被桌面端占用，稍后再试。`)
+      log('use', { result2: switched.ok ? 'ok' : 'failed', index: index + 1 })
+      return true
+    }
 
     case 'rename': {
       const title = args.trim()
@@ -3239,7 +3447,9 @@ export async function handleInboundEvent(ctx, config, data, seen) {
   // Control phrases are consumed here, never delivered to the model.
   // `/new` still starts a fresh conversation; `/help` lists the rest.
   // Any accepted inbound counts as channel activity, commands included, so the
-  // idle-release timer and `/status` see the truth.
+  // idle-release timer and `/status` see the truth. The value *before* this
+  // message is what the idle split below has to judge, so keep a copy.
+  const quietSince = lastInboundAt
   lastInboundAt = Date.now()
   const command = parseSlashCommand(text)
   if (command) {
@@ -3277,6 +3487,35 @@ export async function handleInboundEvent(ctx, config, data, seen) {
   if (consumeQuestionTextAnswer(ctx, config, { chatId, senderId, text })) {
     markSeen()
     return
+  }
+
+  // A chat that comes back after a long quiet spell is usually a new task; the
+  // old session's context would only get in the way, and the alternative is that
+  // every unrelated thing a user ever asked lives in one ever-growing log.
+  const currentId = currentSessionId(config)
+  if (shouldIdleSplit(config, {
+    lastAt: quietSince,
+    hasSession: Boolean(currentId),
+    busy: Boolean(currentId && ctx.agents?.get?.(currentId)?.status === 'running'),
+  })) {
+    const hours = Number(config.idleNewSessionHours)
+    const previousTitle = taskTitleOf(config, currentId) || currentId
+    log({ event: 'session', result: 'idle-split', sessionId: currentId, hours })
+    await switchToNewSession(ctx, config, { chatId, senderId, firstMessage: text, via: 'idle' })
+    // Only when the split actually happened; a failed create falls through to the
+    // normal path so the message is not lost.
+    if (currentSessionId(config) !== currentId) {
+      if (config.notifyOnNew !== false) {
+        void sendChannelText(
+          config,
+          chatId,
+          `距上次对话已超过 ${hours} 小时，已开一个新任务。上一段是「${previousTitle}」，想回去发 /list 再 /use 序号。`,
+        ).catch(() => {})
+      }
+      markSeen()
+      return
+    }
+    log({ event: 'session', result: 'idle-split-failed', sessionId: currentId })
   }
 
   let sessionId = currentSessionId(config)
@@ -4726,6 +4965,9 @@ function startInbound(ctx, config) {
       // an event the previous process already handled.
       for (const eventId of loadSeenEvents(config)) seen.add(eventId)
       bindOwnerFromCredentials(config)
+      // The idle clock outlives the process too: without this a restart would make
+      // every conversation look freshly active and defeat idleNewSessionHours.
+      lastInboundAt = Number(readChannelState(config).lastActivityAt ?? 0) || lastInboundAt
       channelRuntime = { ctx: scoped, config }
       // The active session may already be live from an earlier message; its
       // policy must match the channel's preset even before the next inbound one,

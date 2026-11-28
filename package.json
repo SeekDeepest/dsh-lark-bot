@@ -1,8 +1,8 @@
 {
   "name": "dsh-lark-bot",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "dsh-lark-bot：把 DSH（DeepSeek Harness）接到飞书——在飞书里直接和本机 Agent 对话，流式卡片回答、思考过程、交互问答卡、附件双向收发，并把桌面端其他会话的审批/提问转发到飞书。Feishu/Lark (飞书) bot for DeepSeek Harness — one chat bound to one DSH session, streaming cards, attachments, and approvals answered from the chat.",
+  "description": "dsh-lark-bot：把 DSH（DeepSeek Harness）接到飞书——在飞书里直接和本机 Agent 对话，流式卡片回答、思考过程、交互问答卡、附件双向收发，按任务开多个会话（/task、/list、/use），并把桌面端其他会话的审批/提问转发到飞书。Feishu/Lark (飞书) bot for DeepSeek Harness — one chat bound to one DSH session, streaming cards, attachments, and approvals answered from the chat.",
   "license": "MIT",
   "repository": {
     "type": "git",
