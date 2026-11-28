@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "title": { "en": "dsh-lark-bot", "zh": "dsh-lark-bot 插件源" },
+  "plugins": [
+    {
+      "name": "dsh-lark-bot",
+      "title": { "en": "Lark Bot — Feishu channel for DSH", "zh": "飞书通道（dsh-lark-bot）" },
+      "description": {
+        "en": "Talk to your local DSH agent from Feishu/Lark: streaming answer cards, thinking process, question cards, attachments both ways, one session per task (/task, /list, /use), and approvals or questions from other desktop sessions forwarded into the chat.",
+        "zh": "在飞书里直接和本机 DSH Agent 对话：流式卡片、思考过程、交互问答卡、附件双向收发，按任务开多个会话（/task、/list、/use），并把桌面端其他会话的审批/提问转发到飞书。"
+      },
+      "icon": "icon.svg",
+      "author": "SeekDeepest",
+      "homepage": "https://github.com/SeekDeepest/dsh-lark-bot#readme",
+      "repository": { "url": "https://github.com/SeekDeepest/dsh-lark-bot" },
+      "versions": [
+        {
+          "version": "0.2.0",
+          "publishTimestamp": 1795834331,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/SeekDeepest/dsh-lark-bot",
+            "commit": "a866e79e5780ab184a7aeb85374023c5f17b8091"
+          },
+          "engines": { "dsh": ">=0.2.2-rc.3 <0.3.0" }
+        }
+      ]
+    }
+  ]
+}
