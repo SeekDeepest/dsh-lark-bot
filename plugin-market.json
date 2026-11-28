@@ -20,7 +20,7 @@
           "source": {
             "type": "git",
             "url": "https://github.com/SeekDeepest/dsh-lark-bot",
-            "commit": "a866e79e5780ab184a7aeb85374023c5f17b8091"
+            "commit": "ca206dd68cc1f046fab134826d2e09745306b24a"
           },
           "engines": { "dsh": ">=0.2.2-rc.3 <0.3.0" }
         }
