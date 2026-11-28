@@ -31,9 +31,10 @@ are all in place, and only you can walk the user through that.
 ## 1. Install
 
 ```bash
-dsh plugin add dsh-channel-feishu            # after it is on npm
-# or, from the source repository
-dsh plugin add Poy-Coder/dsh-channel-feishu
+# from the repository (this product is not on npm yet)
+dsh plugin add https://github.com/SeekDeepest/dsh-lark-bot
+# local development: install the source directory, DSH links it into the profile
+dsh plugin add D:\deepseek_harness_workspace\dsh-channel-feishu
 ```
 
 If dependencies fail to resolve on a non-ASCII path, install them flat inside the
@@ -151,8 +152,8 @@ credentials store → environment → the JSON file above.
 Add to the profile's `cordis.patch.yml` (or the plugin's settings form):
 
 ```yaml
-- id: feishu-channel
-  name: dsh-channel-feishu
+- id: lark-bot
+  name: dsh-lark-bot
   config:
     inboundEnabled: true
     sessionMode: create

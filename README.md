@@ -1,7 +1,7 @@
-# dsh-channel-feishu
+# dsh-lark-bot
 
 > **什么时候该用它**：想把 DSH 接到飞书、在飞书里和本机 Agent 说话、用手机通过飞书驱动电脑上的 DSH（Feishu / Lark 通道）。
-> **一条命令装**：`dsh plugin add dsh-channel-feishu`
+> **一条命令装**：`dsh plugin add https://github.com/SeekDeepest/dsh-lark-bot`
 > **装完是什么样**：飞书里给机器人发一句话 → 收到流式卡片回答；左侧会话列表多一条「飞书会话」。
 > **需要准备**：一个飞书自建应用（appId / appSecret）+ 开启长连接事件订阅；入站默认关闭，需显式打开。
 
@@ -12,6 +12,10 @@
 几个工具、已用时多少秒，思考过程另有单独一条消息，Agent 在干什么随时看得见。
 
 用的是你自己在飞书开放平台新建的自建应用（独立机器人），不和别的通道共用事件。
+
+> 这是 [`dsh-channel-feishu`](https://github.com/Poy-Coder/dsh-channel-feishu) 的**产品化分支**（起点 v0.9.46，MIT）：
+> 通道本体沿用上游，并在此之上加了「其他会话的审批/提问也能在飞书里处理」等能力。
+> 上游的提交历史与版权声明一并保留，`git log` / `LICENSE` 里都能查到出处。
 
 **配套（建议一并安装）**：
 
@@ -54,15 +58,16 @@
 
 ## 安装
 
+从 GitHub 仓库装（本产品尚未发布到 npm）：
+
 ```bash
-dsh plugin add dsh-channel-feishu
+dsh plugin add https://github.com/SeekDeepest/dsh-lark-bot
 ```
 
-或从 GitHub 仓库/Release（内容一致）：
+本地开发时直接装源码目录（DSH 会把它 link 进 profile，改完重启即可）：
 
 ```bash
-dsh plugin add https://github.com/Poy-Coder/dsh-channel-feishu
-dsh plugin add https://github.com/Poy-Coder/dsh-channel-feishu/releases/download/v0.9.46/dsh-channel-feishu-0.9.46.tgz
+dsh plugin add D:\deepseek_harness_workspace\dsh-channel-feishu
 ```
 
 依赖必须用扁平结构装（非 ASCII 目录下 pnpm 的软链会把路径写坏）：`pnpm install --node-linker=hoisted`。
@@ -76,7 +81,7 @@ dsh plugin add https://github.com/Poy-Coder/dsh-channel-feishu/releases/download
 ### 第一次安装：五步
 
 1. **装插件**（上面那条 `dsh plugin add`），装完先不要发消息——入站还没开。
-2. **把入站打开**：在 profile 的 `cordis.patch.yml` 找到 `feishu-channel` 那行，把 `inboundEnabled: false` 改成 `true`。
+2. **把入站打开**：在 profile 的 `cordis.patch.yml` 找到 `lark-bot` 那行，把 `inboundEnabled: false` 改成 `true`。
    不改这一行，重启后通道是「装好了但没在听」，发消息不会有任何反应（会收到一条提醒说明这点）。
 3. **确认允许名单**：`allowedUsers` 留空也行，但那样是「第一个给机器人发消息的人成为主人」；想指定就填自己的 `open_id`。
 4. **重启 DSH**（插件在启动时加载，没有热更新）。
@@ -107,7 +112,7 @@ manifest 里声明了 `engines.dsh`（当前 `>=0.2.2-rc.3 <0.3.0`），DSH 在�
 - **想强跑**：可以给这一版 DSH 一个精确版本豁免（插件管理器或 `dsh plugin allow-version`），风险自负；
 - **已给豁免**：插件加载后自检，发现运行版本不在声明范围，会往飞书推一条「插件和这版 DSH 不匹配」；就绪通知里也同时带插件版本和 DSH 版本，方便对账。
 
-升级 DSH 后如果插件跟不上：`dsh plugin add dsh-channel-feishu@latest`（本地开发副本则改 `engines.dsh` 并重装），然后重启 DSH。
+升级 DSH 后如果插件跟不上：`dsh plugin add dsh-lark-bot@latest`（本地开发副本则改 `engines.dsh` 并重装），然后重启 DSH。
 
 ### 更新插件后必须重启本机 DSH
 
@@ -233,7 +238,7 @@ node scripts/wechat-login.mjs --qr   # 二维码直接画在终端，并落一�
 仓库自带一条命令完成"找凭据 + 校验 + 写文件"：
 
 ```bash
-node <profile>/node_modules/dsh-channel-feishu/scripts/setup.mjs
+node <profile>/node_modules/dsh-lark-bot/scripts/setup.mjs
 ```
 
 它会扫描环境变量、现有凭据文件、各 profile 的 `cordis.patch.yml`，先用飞书接口验证 token，
@@ -245,8 +250,8 @@ node <profile>/node_modules/dsh-channel-feishu/scripts/setup.mjs
 安装包自带的 bundle patch 会插入这一行，通常不需要手动加：
 
 ```yaml
-- id: feishu-channel
-  name: "dsh-channel-feishu"
+- id: lark-bot
+  name: "dsh-lark-bot"
   config:
     provider: feishu
     enabled: true
@@ -276,7 +281,7 @@ node <profile>/node_modules/dsh-channel-feishu/scripts/setup.mjs
 
 **`reactions`（表情回执）**：默认开，回合进行中在你那条消息上加一个 `THINKING` 表情，回合结束移除。它的唯一作用是**填补卡片出现前的那一两秒**——消息发出到首帧卡片之间没有别的反馈。卡片一旦出现，它和卡片的状态就是重复的，所以**嫌它多余可以关掉**（`reactions: false`），代价是那几秒没有即时确认。
 
-> **升级注意（0.9.35 的教训）**：0.9.35 曾把默认值写成 `workspace-write`，导致**没有显式配置过的老 profile 静默降级**（见 [issue #4](https://github.com/Poy-Coder/dsh-channel-feishu/issues/4)）。0.9.37 起默认值改回「不配置」，升级不再改变已有 profile 的行为。如果你的 profile 里没有 `permissionPreset` 而希望保持全自动，请显式写 `permissionPreset: danger-full-access`。
+> **升级注意（0.9.35 的教训）**：0.9.35 曾把默认值写成 `workspace-write`，导致**没有显式配置过的老 profile 静默降级**（见 [issue #4](https://github.com/SeekDeepest/dsh-lark-bot/issues/4)）。0.9.37 起默认值改回「不配置」，升级不再改变已有 profile 的行为。如果你的 profile 里没有 `permissionPreset` 而希望保持全自动，请显式写 `permissionPreset: danger-full-access`。
 
 ### 3. 飞书侧
 
@@ -487,7 +492,7 @@ allowedUsers:
 
 发现 bug、行为不符合预期，或者想加某个功能，直接开 issue：
 
-- 飞书通道：<https://github.com/Poy-Coder/dsh-channel-feishu/issues>
+- 飞书通道：<https://github.com/SeekDeepest/dsh-lark-bot/issues>
 - 微信通道：<https://github.com/Poy-Coder/dsh-channel-wechat-ilink/issues>
 - 会话列表指示器：<https://github.com/Poy-Coder/dsh-im-indicator/issues>
 

@@ -57,7 +57,7 @@ export {
 
 export { providerIds, registerProvider, resolveProvider } from './providers/registry.js'
 
-export const name = 'feishu-channel'
+export const name = 'lark-bot'
 export const inject = ['tools']
 
 /**
@@ -144,10 +144,10 @@ let activeProvider
  * so a WeChat row never has to pretend it is Feishu.
  */
 const CHANNEL_PROFILES = {
-  // `publishName` is the npm name, which differs from the local package name: the
-  // repository package is `dsh-feishu-channel` while the published one is
-  // `dsh-channel-feishu`, and the version check must ask the registry for the latter.
-  feishu: { label: '飞书', fileSlug: 'feishu', workspaceName: 'dsh-feishu', sessionPrefix: '飞书会话', toolPrefix: 'feishu', publishName: 'dsh-channel-feishu' },
+  // `publishName` is the npm name the version check asks the registry for. This repo
+  // started as a fork of `dsh-channel-feishu@0.9.46` and is its own product now, so the
+  // check must ask for our own name rather than the upstream one.
+  feishu: { label: '飞书', fileSlug: 'feishu', workspaceName: 'dsh-feishu', sessionPrefix: '飞书会话', toolPrefix: 'feishu', publishName: 'dsh-lark-bot' },
   wechat: { label: '微信', fileSlug: 'wechat', workspaceName: 'dsh-wechat', sessionPrefix: '微信会话', toolPrefix: 'wechat', publishName: 'dsh-channel-wechat-ilink' },
 }
 
@@ -1644,7 +1644,7 @@ const INBOUND_DEDUPE_LIMIT = 256
 
 function warnTo(ctx, message) {
   try {
-    ctx?.logger?.warn?.(`[feishu-channel] ${message}`)
+    ctx?.logger?.warn?.(`[lark-bot] ${message}`)
   } catch {
     // logging must never break message delivery
   }

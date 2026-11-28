@@ -10,8 +10,8 @@
 #                                  sessions in the channel workspace switch to the
 #                                  preset below once inbound is on
 - insert:
-    - id: feishu-channel
-      name: 'dsh-channel-feishu'
+    - id: lark-bot
+      name: 'dsh-lark-bot'
       config:
         # Transport adapter: providers/registry.js owns the list.
         provider: feishu

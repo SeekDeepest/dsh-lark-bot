@@ -1,16 +1,16 @@
 {
-  "name": "dsh-channel-feishu",
-  "version": "0.9.47-dev.2",
+  "name": "dsh-lark-bot",
+  "version": "0.1.0",
   "type": "module",
-  "description": "把 DSH（DeepSeek Harness）接到飞书：在飞书里直接和本机 Agent 对话，流式卡片回答、思考过程、交互问答卡、附件双向收发。Feishu/Lark (飞书) channel for DeepSeek Harness — one chat bound to one DSH session, streaming cards and attachments.",
+  "description": "dsh-lark-bot：把 DSH（DeepSeek Harness）接到飞书——在飞书里直接和本机 Agent 对话，流式卡片回答、思考过程、交互问答卡、附件双向收发，并把桌面端其他会话的审批/提问转发到飞书。Feishu/Lark (飞书) bot for DeepSeek Harness — one chat bound to one DSH session, streaming cards, attachments, and approvals answered from the chat.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Poy-Coder/dsh-channel-feishu.git"
+    "url": "https://github.com/SeekDeepest/dsh-lark-bot.git"
   },
-  "homepage": "https://github.com/Poy-Coder/dsh-channel-feishu#readme",
+  "homepage": "https://github.com/SeekDeepest/dsh-lark-bot#readme",
   "bugs": {
-    "url": "https://github.com/Poy-Coder/dsh-channel-feishu/issues"
+    "url": "https://github.com/SeekDeepest/dsh-lark-bot/issues"
   },
   "keywords": [
     "dsh",

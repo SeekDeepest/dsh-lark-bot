@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * One-command credential setup for dsh-channel-feishu.
+ * One-command credential setup for dsh-lark-bot.
  *
  * The only manual step left after `dsh plugin add` is teaching the plugin the
  * Feishu app credentials. Doing that by hand invites two mistakes: a UTF-8 BOM
