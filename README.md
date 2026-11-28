@@ -49,6 +49,7 @@
 - **附件**：入站图片和 `file` 消息（pdf/docx/xlsx/zip/音频）都下载到 `<workspacePath>/attachments/`，消息里附上绝对路径
 - **会话自动创建**：全新安装时，第一条飞书消息会自动建会话和「飞书」工作区，不需要先手填 `sessionId`
 - **桌面端镜像**：在桌面 GUI 里给同一会话发的消息，会以「来自桌面端：…」转发到飞书
+- **跨会话转发**：桌面 GUI 里**任何一个**会话弹出审批或选择题时，飞书也会收到一张写着「来自：哪个会话」的卡片；你在飞书上点完，那边就直接往下走，不必切回电脑（`watchAllSessions: true` 开启，详见[下面](#其他会话的审批提问也能在飞书里处理)）
 - **诊断日志**：`~/.dsh/feishu-inbound.log`，JSONL、带 `level` 分级、4 MB 轮转
 
 ## 安装
@@ -259,6 +260,10 @@ node <profile>/node_modules/dsh-channel-feishu/scripts/setup.mjs
     problemNotices: true        # 出错/崩溃时往飞书推原因；关掉只剩日志
     textProgressSeconds: 30     # 纯文本通道（微信）的进度间隔；0 = 不发进度
     mirrorUserMessages: true    # 桌面端消息转发到飞书
+    watchAllSessions: false     # 桌面端其他会话的审批/提问也转发到飞书
+    watchChatId: ""             # 转发到哪个聊天；空 = 用 defaultChatId（再空 = 本通道自己的聊天）
+    watchMode: answer           # answer = 飞书能直接裁决；notify = 只通知，请回桌面端处理
+    watchWaitForGui: true       # 同时等桌面端：谁先答谁算数
     permissionPreset: workspace-write    # 显式固定；不写则不改变会话原有策略
     applyPermissionPreset: true
     region: feishu
@@ -388,6 +393,40 @@ allowedUsers:
 | `approvalPrompts` | `true` | 关掉则由 DSH 原本的审批路径处理（无人看守时会卡住） |
 | `approvalTimeoutSeconds` | `300` | 多久没回复按拒绝处理 |
 
+## 其他会话的审批/提问，也能在飞书里处理
+
+上面的卡片只覆盖**这个通道自己的会话**。你在桌面 GUI 里开的会话、跑长任务的那个窗口，照样会弹审批和选择题——而那时你人可能不在电脑前。
+
+打开 `watchAllSessions` 后，**桌面上任何一个会话**的审批/提问都会往飞书发一张卡，标题下多一行灰字说明它来自哪里：
+
+```
+┌────────────────────────────────────────┐
+│ 需要你批准一次工具调用                   │
+│ 来自：修卡片渲染（D:\work\dsh）          │
+│ 工具：pwsh                             │
+│ 原因：写入工作区以外的路径                │
+│ 等待你的批准…                           │
+│  [ 允许这一次 ]   [ 拒绝 ]              │
+└────────────────────────────────────────┘
+```
+
+- **谁先答谁算数**：飞书点了按钮，桌面端那张卡立刻收尾成「已在原会话里处理」；反过来你在桌面上先答了，飞书这张卡也会收尾成「已在原会话里回答」，不会留一张还能点、但点了没用的卡；
+- **转发来的审批不会自动拒绝**。通道自己的审批超时按拒绝处理（没人看守，沉默不等于同意）；转发的是**你自己在看着的会话**，所以超时只让飞书这张卡失效，原会话继续等——不会因为你去吃饭就把一个正经请求拒掉；
+- **转发来的问答卡超时只收尾卡片**：到点后飞书这张卡写「等待超时：卡片已关闭，请在原会话继续回答。」并关闭，问题本身留在原会话里继续等；那张卡的条目同时被丢掉，所以你之后随手回一句「1」也不会误答一个已经没人看得见的问题；
+- **`watchMode: notify`** 只通知、不收答案（不消耗卡片更新配额，也不会有「点了没反应」的困惑）：飞书发一句话说明哪个会话在等什么，你回桌面端处理；
+- **同一个聊天里同时有两条待处理请求时，纯文本回复不猜目标**：回 `1` 会收到「这个聊天里有 2 个待批准的请求，请点对应卡片上的…」——点卡片永远指向唯一一条。
+
+配置：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `watchAllSessions` | `false` | 总开关。只管桌面 GUI 会话；子代理与定时任务不转发 |
+| `watchChatId` | `""` | 转发到哪个聊天。空 = `defaultChatId`，再空 = 本通道当前的聊天 |
+| `watchMode` | `answer` | `answer` 可在飞书直接裁决；`notify` 只通知 |
+| `watchWaitForGui` | `true` | 关掉就只等飞书：桌面端不再收到这个请求（全在手机上处理时更干净） |
+
+> 转发不改变会话本身的权限策略，也不占用新的飞书权限：用的是同一套卡片与按钮回调。
+
 ## 长回答发不出去时不会静默
 
 微信侧一轮回答是一条完整消息，只有超过 1800 字才拆续条。每一段**独立重试**（0 / 0.8s / 2s / 5s 退避），上下文 token 过期（`ret=-2`、`ret=100`）会去掉 token 再试一次。
@@ -413,7 +452,8 @@ allowedUsers:
 - 常见 `result`：`entry`（事件刚到达，带 `messageId`/`type`/`chatId`）、`handled`（回调耗时 `ms`）、
   `delivered`、`bootstrap`（自动建会话）、`owner-bound`、`dropped`（附 `reason`）、
   `parse-null` / `dedupe-hit`（被自身拦下，附原因）、`reconcile`（重连补拉：`clean` / `recovered count=N`）、
-  `card-sent`、`answered`、`card-update-failed`。
+  `card-sent`、`answered`、`card-update-failed`、`notified`（转发只通知未收答案）、
+  `card-expired`（转发的问答卡到点收尾）、`desktop`（原会话先答，飞书卡片收尾）。
 
 ### 丢消息怎么看
 

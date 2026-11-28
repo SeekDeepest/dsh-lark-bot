@@ -99,6 +99,13 @@ export const Config = z.object({
   approvalTimeoutSeconds: z.number().default(300)
     .description('How long an approval prompt waits for a reply before it is treated as refused.'),
   questionTimeoutSeconds: z.number().default(600).description('Seconds a question card waits for an answer before it is skipped; 0 waits forever.'),
+  watchAllSessions: z.boolean().default(false)
+    .description('Also forward the approvals and questions of sessions this channel does not own (desktop GUI) to the channel chat, so a prompt is never stranded on a screen nobody is looking at. The answering side keeps working: the first answer wins.'),
+  watchChatId: z.string().default('').description('Chat that receives forwarded approvals and questions; empty falls back to defaultChatId, then to the credentials-file default chat.'),
+  watchMode: z.union([z.const('answer'), z.const('notify')]).default('answer')
+    .description('answer: the chat decides the forwarded prompt. notify: send one message that it is waiting and leave the decision to the session\'s own surface.'),
+  watchWaitForGui: z.boolean().default(true)
+    .description('Forwarded prompts stay answerable in the session that raised them, and the first answer wins. false stops offering the prompt to the session once the chat has it.'),
   thinking: z.boolean().default(true).description('Show the native thinking process (reasoning and tool calls) during a turn.'),
   thinkingHidden: z.boolean().default(false).description('Hide the thinking process once the turn finishes.'),
   reactions: z.boolean().default(true).description('Acknowledge an inbound message with a reaction while the turn runs.'),
@@ -2947,6 +2954,9 @@ export async function statusText(ctx, config, chatId) {
     `目标群：${chatId || settings.defaultChatId || '(无)'}`,
     `问答：${config.questionCards === false ? '关闭' : '开启'}${pendingQuestions.size > 0 ? `（等待回答 ${pendingQuestions.size}）` : ''}`,
     `审批：${config.approvalPrompts === false ? '关闭' : '开启'}${pendingApprovals.size > 0 ? `（等待批准 ${pendingApprovals.size}）` : ''}`,
+    `转发：${config.watchAllSessions === true
+      ? `开启（${config.watchMode === 'notify' ? '只通知' : '可直接裁决'} · ${config.watchWaitForGui === false ? '桌面端不再应答' : '桌面端也可答'}）`
+      : '关闭'}`,
     `提供方：${provider().id}`,
     ...(updateNotice(versionState) ? [updateNotice(versionState)] : []),
     `补拉：${config.reconcile === false
@@ -3521,8 +3531,17 @@ function optionChips({ callId, questionIndex, options }) {
  * A multi-select question keeps a patchable tick line above its 提交 button; a
  * free-text question relies on the reply fallback.
  */
-export function questionCardJson({ callId, questions, selections, skipped, note, answered, offset = 0, title }) {
+export function questionCardJson({ callId, questions, selections, skipped, note, answered, offset = 0, title, source }) {
   const elements = []
+  // A forwarded prompt lives in a chat that did not ask for it: name the session
+  // that did, or the reader cannot tell which window is blocked on the answer.
+  if (source) {
+    elements.push({
+      tag: 'markdown',
+      text_size: 'notation',
+      content: `<font color="grey">来自：${escapeMarkdownInline(source)}</font>`,
+    })
+  }
   questions.forEach((question, index) => {
     const options = Array.isArray(question?.options) ? question.options : []
     const multi = question?.multiSelect === true
@@ -3642,10 +3661,11 @@ export function questionCardJson({ callId, questions, selections, skipped, note,
  * @param {{ toolName: string, reason?: string, decision?: 'allow' | 'deny' }} input
  * @returns {object} a CardKit 2.0 card
  */
-export function approvalCardJson({ toolName, reason, decision }) {
+export function approvalCardJson({ toolName, reason, decision, source }) {
   const elements = []
   const lines = [`**工具**：${escapeMarkdownInline(toolName || 'tool')}`]
   if (reason) lines.push(`**原因**：${escapeMarkdownInline(reason)}`)
+  if (source) lines.push(`<font color="grey">来自：${escapeMarkdownInline(source)}</font>`)
   elements.push({ tag: 'markdown', content: lines.join('\n') })
 
   // Nothing is appended once settled: the header already carries the outcome and
@@ -3828,9 +3848,122 @@ function questionChatOf(config, sessionId) {
   if (bound) return bound
   const pinned = String(config.sessionId ?? '').trim()
   if (pinned && pinned === sessionId) {
-    try { return String(provider().settings().defaultChatId ?? '') } catch { return '' }
+    // The pinned session has no chat memory yet: the row's own defaultChatId is
+    // what the channel will answer into, so read it before asking the transport.
+    try { return String(provider().settings().defaultChatId ?? '') } catch { return String(config.defaultChatId ?? '').trim() }
   }
   return ''
+}
+
+/** Chat that receives forwarded prompts: the explicit watch chat, else the default. */
+export function watchChatOf(config) {
+  const explicit = String(config?.watchChatId ?? '').trim()
+  if (explicit) return explicit
+  const rowDefault = String(config?.defaultChatId ?? '').trim()
+  if (rowDefault) return rowDefault
+  try { return String(provider().settings().defaultChatId ?? '') } catch { return '' }
+}
+
+/**
+ * Where this session's approvals and questions should be asked.
+ *
+ * `foreign` marks a session the channel does not own (desktop GUI): the prompt is
+ * forwarded to the watched chat, but the session that raised it must keep working,
+ * so its own answering surface stays in the race.
+ * @returns {{ chatId: string, foreign: boolean }}
+ */
+export function promptTargetOf(config, sessionId) {
+  const owned = sessionId ? questionChatOf(config, sessionId) : ''
+  if (owned) return { chatId: owned, foreign: false }
+  if (config?.watchAllSessions !== true) return { chatId: '', foreign: false }
+  return { chatId: watchChatOf(config), foreign: true }
+}
+
+/**
+ * Name the session a forwarded prompt came from.
+ *
+ * The title is what the reader recognises in the GUI; the workspace directory
+ * disambiguates two untitled sessions. Both are optional, so fall back to the id.
+ */
+function sessionLabelOf(ctx, agent) {
+  const sessionId = String(agent?.id ?? '')
+  let title = ''
+  try {
+    const snapshot = ctx?.get?.('sessionTitle')?.get?.(agent?.session)
+    title = String(snapshot?.title ?? '').trim()
+  } catch { /* title is optional */ }
+  let dir = ''
+  try {
+    const cwd = String(agent?.session?.header?.cwd ?? '').trim()
+    if (cwd) dir = cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? ''
+  } catch { /* cwd is optional */ }
+  if (title && dir) return `${title}（${dir}）`
+  if (title || dir) return title || dir
+  const short = sessionId.replace(/^session-/, '').slice(0, 8)
+  return short ? `会话 ${short}` : '未知会话'
+}
+
+/**
+ * Resolve a prompt with whichever answering surface replies first.
+ *
+ * A forwarded prompt is one prompt in two places, and both places must stay live:
+ * the desktop GUI keeps its own forwarder, so it can still answer. `next()` is the
+ * rest of the waterfall, and its failure modes are silent: `unavailable` means no
+ * forwarder existed, a throw means one failed. Neither is an answer, so both wait
+ * forever instead of settling the prompt into a state nobody chose.
+ * @template T
+ * @param {Promise<T>} pendingPromise the chat's own answer
+ * @param {() => Promise<T>} next the waterfall continuation
+ * @param {boolean} waitForOther whether the session's own surface may still answer
+ * @returns {Promise<{ side: 'chat' | 'session', value: T }>}
+ */
+export async function firstAnswer(pendingPromise, next, waitForOther) {
+  const here = Promise.resolve(pendingPromise).then((value) => ({ side: 'chat', value }))
+  if (!waitForOther) return await here
+  const never = new Promise(() => {})
+  const other = Promise.resolve()
+    .then(() => next())
+    .then(
+      (value) => (value === 'unavailable' || value === undefined ? never : { side: 'session', value }),
+      () => never,
+    )
+  return await Promise.race([here, other])
+}
+
+/**
+ * Arm one step's answer window.
+ *
+ * Owned sessions keep the old behaviour: the question is skipped when the window
+ * closes. A forwarded one must not answer on the user's behalf, so only its Feishu
+ * card is retired — the prompt keeps waiting in the session that asked, where the
+ * user can still answer it.
+ */
+function armQuestionTimer(config, pending) {
+  if (pending.timer) {
+    clearTimeout(pending.timer)
+    pending.timer = undefined
+  }
+  if (!(pending.timeoutMs > 0)) return
+  if (pending.foreign !== true) {
+    pending.timer = setTimeout(() => finishQuestion(config, pending, 'timeout'), pending.timeoutMs)
+    pending.timer.unref?.()
+    return
+  }
+  pending.timer = setTimeout(() => {
+    // The card is gone from every device that could click it, so the pending entry
+    // has to go too: otherwise a later stray "1" answers a prompt nobody can see.
+    const stale = { ...pending }
+    pending.cardId = ''
+    pending.messageId = ''
+    pending.expired = true
+    pendingQuestions.delete(questionKeyOf(pending.sessionId, pending.callId))
+    logInbound(config, {
+      event: 'question', result: 'card-expired',
+      sessionId: pending.sessionId, callId: pending.callId, chatId: pending.chatId,
+    })
+    void closeQuestionCard(config, stale, 'expired')
+  }, pending.timeoutMs)
+  pending.timer.unref?.()
 }
 
 /** Rewrite every live element of one question card (ticks, then the status line). */
@@ -3840,7 +3973,11 @@ async function refreshQuestionCard(config, pending, status, answers) {
     ? `已选择：${(answers ?? []).map((item) => item.selected.join('、') || (item.custom ? `“${item.custom}”` : '跳过')).join('；')}`
     : status === 'timeout'
       ? '等待超时，已跳过。'
-      : status === 'skipped'
+      : status === 'expired'
+        ? '等待超时：卡片已关闭，请在原会话继续回答。'
+        : status === 'desktop'
+          ? '已在原会话里回答。'
+          : status === 'skipped'
         ? '已跳过。'
         : status === 'supplement'
           ? '等你补充：直接回复文字即可（再点「补充」可取消）。'
@@ -3889,7 +4026,10 @@ async function closeQuestionCard(config, pending, status, answers) {
       sequence: pending.sequence,
       summary: status === 'answered'
         ? `已选择：${(answers ?? []).map((item) => item.selected.join('、') || (item.custom ? `“${item.custom}”` : '跳过')).join('；')}`
-        : status === 'timeout' ? '等待超时，已跳过。' : status === 'skipped' ? '已跳过。' : '已取消。',
+        : status === 'timeout' ? '等待超时，已跳过。'
+          : status === 'expired' ? '等待超时：请在原会话继续回答。'
+            : status === 'desktop' ? '已在原会话里回答。'
+              : status === 'skipped' ? '已跳过。' : '已取消。',
     })
   } catch (error) {
     logInbound(config, {
@@ -3945,11 +4085,9 @@ async function advanceQuestionCard(ctx, config, pending) {
     const sent = await sendQuestionCard(ctx, config, pending)
     if (!sent) {
       finishQuestion(config, pending, 'answered')
-    } else if (pending.timeoutMs > 0) {
+    } else {
       // Every step gets the full answer window instead of sharing one deadline.
-      if (pending.timer) clearTimeout(pending.timer)
-      pending.timer = setTimeout(() => finishQuestion(config, pending, 'timeout'), pending.timeoutMs)
-      pending.timer.unref?.()
+      armQuestionTimer(config, pending)
     }
     return sent
   } finally {
@@ -4018,6 +4156,7 @@ async function sendQuestionCard(ctx, config, pending) {
       offset: step,
       title: total > 1 ? `第 ${step + 1}/${total} 题` : undefined,
       note: total > 1 ? `第 ${step + 1}/${total} 题 · 等待你的回答…` : '等待你的回答…',
+      source: pending.source,
     })
     const cardId = await provider().card.createRaw({ card })
     const messageId = await provider().card.attach({ chatId: pending.chatId, cardId })
@@ -4098,8 +4237,12 @@ function finishApproval(config, pending, outcome) {
   // buttons), otherwise the reader cannot tell whether their click landed.
   if (pending.cardId) {
     const decision = outcome === 'allowed-once' ? 'allow' : outcome === 'rejected' ? 'deny' : undefined
-    const card = approvalCardJson({ toolName: pending.toolName, reason: pending.reason, decision })
-    const headline = decision === 'allow' ? '已允许这一次' : decision === 'deny' ? '已拒绝' : '已取消'
+    const card = approvalCardJson({ toolName: pending.toolName, reason: pending.reason, decision, source: pending.source })
+    const headline = decision === 'allow'
+      ? '已允许这一次'
+      : decision === 'deny'
+        ? '已拒绝'
+        : outcome === 'desktop' ? '已在原会话里处理' : '已取消'
     pending.sequence = Number(pending.sequence ?? 1) + 1
     void (async () => {
       try {
@@ -4115,7 +4258,9 @@ function finishApproval(config, pending, outcome) {
           ? '<font color="green">已允许这一次。</font>'
           : decision === 'deny'
             ? '<font color="red">已拒绝。</font>'
-            : '<font color="grey">已取消。</font>'
+            : outcome === 'desktop'
+              ? '<font color="grey">已在原会话里处理。</font>'
+              : '<font color="grey">已取消。</font>'
         await provider().card.update({
           cardId: pending.cardId,
           content: status,
@@ -4139,7 +4284,8 @@ function finishApproval(config, pending, outcome) {
 export async function answerApproval(ctx, config, request, next) {
   if (config.approvalPrompts === false) return await next()
   const sessionId = String(request?.agent?.id ?? '')
-  const chatId = sessionId ? questionChatOf(config, sessionId) : ''
+  const target = promptTargetOf(config, sessionId)
+  const { chatId } = target
   if (!sessionId || !chatId) return await next()
   if (pendingApprovals.has(sessionId)) return await next()
 
@@ -4153,9 +4299,27 @@ export async function answerApproval(ctx, config, request, next) {
   ).trim()
   const seconds = Number(config.approvalTimeoutSeconds ?? 300)
   const timeoutMs = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0
+  // A forwarded approval is never refused on the user's behalf: an unattended
+  // desktop prompt is exactly the case this feature exists to cover.
+  const waitMs = target.foreign ? 0 : timeoutMs
+  const source = target.foreign ? sessionLabelOf(ctx, request?.agent) : ''
+
+  if (target.foreign && config.watchMode === 'notify') {
+    const notice = [
+      `⏳「${source}」在等你批准一次工具调用`,
+      `工具：${toolName}`,
+    ]
+    if (reason) notice.push(`原因：${reason}`)
+    notice.push('', '请在 DSH 桌面端处理。')
+    try { await sendChannelText(config, chatId, notice.join('\n')) } catch { /* a notice that fails to send changes nothing */ }
+    logInbound(config, {
+      event: 'approval', result: 'notified', tool: toolName, sessionId, chatId,
+    })
+    return await next()
+  }
 
   const pending = {
-    key: sessionId, sessionId, chatId, toolName, reason,
+    key: sessionId, sessionId, chatId, toolName, reason, source, foreign: target.foreign,
     done: false, resolve: undefined, timer: undefined,
     signal: request?.signal, abortHandler: undefined, askedAt: Date.now(),
   }
@@ -4167,11 +4331,13 @@ export async function answerApproval(ctx, config, request, next) {
     `工具：${toolName}`,
   ]
   if (reason) lines.push(`原因：${reason}`)
+  if (source) lines.push(`来自：${source}`)
   lines.push('', '回复 1 允许这一次，回复 2 拒绝。')
-  if (timeoutMs > 0) lines.push(`超过 ${Math.round(timeoutMs / 60_000)} 分钟没回复，按拒绝处理。`)
+  if (waitMs > 0) lines.push(`超过 ${Math.round(waitMs / 60_000)} 分钟没回复，按拒绝处理。`)
+  else if (target.foreign) lines.push('这个请求不会自动拒绝，桌面端也可以直接处理。')
 
   try {
-    const card = approvalCardJson({ toolName, reason })
+    const card = approvalCardJson({ toolName, reason, source })
     const cardId = await provider().card.createRaw({ card })
     const messageId = await provider().card.attach({ chatId, cardId })
     pending.cardId = cardId
@@ -4194,15 +4360,20 @@ export async function answerApproval(ctx, config, request, next) {
     }
   }
 
-  if (timeoutMs > 0) {
-    pending.timer = setTimeout(() => finishApproval(config, pending, 'rejected'), timeoutMs)
+  if (waitMs > 0) {
+    pending.timer = setTimeout(() => finishApproval(config, pending, 'rejected'), waitMs)
     pending.timer.unref?.()
   }
   if (pending.signal) {
     pending.abortHandler = () => finishApproval(config, pending, 'cancelled')
     try { pending.signal.addEventListener('abort', pending.abortHandler, { once: true }) } catch { /* ignore */ }
   }
-  return await outcome
+  if (!target.foreign) return await outcome
+  // One prompt, two answering surfaces: whichever answers first wins, and a
+  // desktop answer retires the chat card instead of leaving it clickable.
+  const winner = await firstAnswer(outcome, next, config.watchWaitForGui !== false)
+  if (winner.side === 'session') finishApproval(config, pending, 'desktop')
+  return winner.value
 }
 
 /**
@@ -4231,10 +4402,20 @@ export function parseApprovalAnswer(text) {
  */
 export function consumeApprovalTextAnswer(ctx, config, { chatId, senderId, text }) {
   if (config.approvalPrompts === false) return false
-  const pending = [...pendingApprovals.values()].find((item) => item.chatId === chatId && !item.done)
-  if (!pending) return false
+  const candidates = [...pendingApprovals.values()].filter((item) => item.chatId === chatId && !item.done)
+  if (candidates.length === 0) return false
   const verdict = parseApprovalAnswer(text)
   if (!verdict) return false
+  if (candidates.length > 1) {
+    // Two live approvals in one chat are indistinguishable from a typed "1"; the
+    // cards are not, so the text path asks instead of guessing which one it meant.
+    void sendChannelText(
+      config, chatId,
+      `这个聊天里有 ${candidates.length} 个待批准的请求，请点对应卡片上的「允许这一次」或「拒绝」。`,
+    ).catch(() => {})
+    return true
+  }
+  const pending = candidates[0]
   lastInboundAt = Date.now()
   finishApproval(config, pending, verdict === 'allow' ? 'allowed-once' : 'rejected')
   void sendChannelText(config, chatId, verdict === 'allow' ? '已允许这一次。' : '已拒绝。').catch(() => {})
@@ -4243,13 +4424,26 @@ export function consumeApprovalTextAnswer(ctx, config, { chatId, senderId, text 
 
 export async function answerUserQuestion(ctx, config, request, next) {
   const sessionId = String(request?.agent?.id ?? '')
-  const chatId = sessionId ? questionChatOf(config, sessionId) : ''
+  const target = promptTargetOf(config, sessionId)
+  const { chatId } = target
   if (!sessionId || !chatId) return await next()
   const questions = normalizeQuestions(request?.questions)
   if (questions.length === 0) return await next()
+  const source = target.foreign ? sessionLabelOf(ctx, request?.agent) : ''
   const callId = String(request?.wait?.callId ?? `qa-${randomUUID()}`)
   const key = questionKeyOf(sessionId, callId)
   if (pendingQuestions.has(key)) return await next()
+
+  // A forwarded question is still one question: with no card to answer it, say what
+  // is waiting and let the session's own surface take it.
+  if (target.foreign && (config.watchMode === 'notify' || config.questionCards === false)) {
+    const notice = [`⏳「${source}」在等你回答一个问题`, String(questions[0]?.question ?? '').trim()]
+    if (questions.length > 1) notice.push(`（共 ${questions.length} 题）`)
+    notice.push('', '请在 DSH 桌面端回答。')
+    try { await sendChannelText(config, chatId, notice.filter(Boolean).join('\n')) } catch { /* best effort */ }
+    logInbound(config, { event: 'question', result: 'notified', sessionId, chatId })
+    return await next()
+  }
 
   const timeoutSeconds = Number(config.questionTimeoutSeconds ?? 600)
   const timeoutMs = Number.isFinite(timeoutSeconds) && timeoutSeconds >= 0 ? timeoutSeconds * 1000 : 600_000
@@ -4262,6 +4456,7 @@ export async function answerUserQuestion(ctx, config, request, next) {
     customs: {},
     step: 0,
     timeoutMs,
+    source, foreign: target.foreign,
     messageId: '', cardId: '', sequence: 1,
     done: false, status: '', signal: request?.signal,
     resolve: undefined, reject: undefined, timer: undefined, abortHandler: undefined,
@@ -4279,16 +4474,22 @@ export async function answerUserQuestion(ctx, config, request, next) {
     return await next()
   }
   questionStats.asked += 1
-  if (timeoutMs > 0) {
-    pending.timer = setTimeout(() => finishQuestion(config, pending, 'timeout'), timeoutMs)
-    pending.timer.unref?.()
-  }
+  armQuestionTimer(config, pending)
   if (pending.signal) {
     pending.abortHandler = () => finishQuestion(config, pending, 'aborted')
     try { pending.signal.addEventListener('abort', pending.abortHandler, { once: true }) } catch { /* ignore */ }
   }
   try {
-    return { answers: await answersPromise }
+    if (!target.foreign) return { answers: await answersPromise }
+    const here = answersPromise.then((answers) => ({ answers: Array.isArray(answers) ? answers : [] }))
+    const winner = await firstAnswer(here, next, config.watchWaitForGui !== false)
+    if (winner.side === 'session') {
+      // The desktop answered first: the chat card has nothing left to collect, and
+      // the answer the session gave is what the model must receive.
+      finishQuestion(config, pending, 'desktop')
+      return { answers: Array.isArray(winner.value?.answers) ? winner.value.answers : [] }
+    }
+    return winner.value
   } finally {
     if (pending.timer) {
       clearTimeout(pending.timer)
@@ -4405,8 +4606,27 @@ export async function handleQuestionCardAction(ctx, config, raw) {
  */
 export function consumeQuestionTextAnswer(ctx, config, { chatId, senderId, text }) {
   if (config.questionCards === false) return false
-  const pending = [...pendingQuestions.values()].find((item) => item.chatId === chatId && !item.done)
-  if (!pending) return false
+  const candidates = [...pendingQuestions.values()].filter((item) => item.chatId === chatId && !item.done)
+  if (candidates.length === 0) return false
+  if (candidates.length > 1) {
+    // Two live question cards in one chat: a typed "1" cannot say which one it
+    // answers. Only a reply that could answer either one is intercepted, so an
+    // unrelated message still reaches the agent.
+    const ambiguous = candidates.some((item) => {
+      const index = item.step ?? 0
+      const parsed = parseQuestionText(text, [item.questions[index]], {
+        allowCustom: provider().freeTextAnswers === true,
+      })
+      return parsed !== null && parsed !== undefined
+    })
+    if (!ambiguous) return false
+    void sendChannelText(
+      config, chatId,
+      `这个聊天里有 ${candidates.length} 个待回答的问题，请点对应卡片上的选项作答。`,
+    ).catch(() => {})
+    return true
+  }
+  const pending = candidates[0]
   if (pending.advancing === true) return false
   const index = pending.step ?? 0
   const question = pending.questions[index]

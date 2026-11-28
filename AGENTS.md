@@ -315,6 +315,21 @@ scan instead of a manual trip to the console.
   bug where only the 30 s bubble ever appeared), and the WeChat row loads a **generated
   copy** (`dsh-channel-wechat`), so editing the source alone leaves WeChat on old code —
   run `build-wechat.mjs` (or `sync-check.ps1` will report it).
+- **A forwarded prompt is one prompt in two places, and whoever answers first wins.**
+  With `watchAllSessions` a desktop session's approval/question also appears in the chat;
+  `firstAnswer` races the chat's own promise against the session's `next()`. Treat a
+  `next()` rejection or `"unavailable"` as *still waiting* — those are exactly what the
+  user-questions/approval dispatchers return when no desktop surface is attached, and
+  ending the race on them makes the prompt vanish from the only place that can answer it.
+  When the session wins, the chat card is retired (`result: desktop`), never left
+  clickable. A forwarded prompt is **not** auto-rejected on timeout (that rule belongs to
+  unattended channel turns): a forwarded question only closes its card
+  (`card-expired`: the card says so, and its entry is dropped so a later stray reply
+  cannot answer a prompt nobody can see any more) while the session itself keeps waiting.
+- **A plain-text verdict must be unambiguous.** `consumeApprovalTextAnswer` and
+  `consumeQuestionTextAnswer` refuse to guess when one chat holds two live prompts: they
+  say how many are waiting and point at the cards, because a typed `1` cannot say which
+  one it means while a button can.
 
 ## 9. How this differs from other Feishu plugins (tell the user if they ask)
 
