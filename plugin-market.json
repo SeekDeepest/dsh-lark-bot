@@ -1,28 +1,38 @@
 {
   "format": 1,
-  "title": { "en": "dsh-lark-bot", "zh": "dsh-lark-bot 插件源" },
+  "title": {
+    "en": "dsh-lark-bot",
+    "zh": "dsh-lark-bot 插件源"
+  },
   "plugins": [
     {
       "name": "dsh-lark-bot",
-      "title": { "en": "Lark Bot — Feishu channel for DSH", "zh": "飞书通道（dsh-lark-bot）" },
+      "title": {
+        "en": "Lark Bot — Feishu channel for DSH",
+        "zh": "飞书通道（dsh-lark-bot）"
+      },
       "description": {
-        "en": "A Feishu/Lark channel for DSH: your own self-built app over a long-lived socket, no public callback or relay. A chat is one DSH session — streaming answer cards, the thinking process on its own message, and tool progress refreshed every 10s (which tool, how many, how long) so a long turn never looks stuck. Question and approval cards are answered by tapping, images and files move both ways into the workspace, tasks get their own sessions (/task, /list, /use, auto-split when idle), and approvals or questions from any desktop session can be forwarded to the chat to decide there. Reconnects heal, long turns renew their card, interrupted cards are closed out after a crash.",
-        "zh": "把 DSH 接到飞书（Feishu/Lark）：自建应用、长连接直达本机，不需要公网回调。飞书私聊即一段会话——流式卡片回答、思考过程单独一条、长任务每 10 秒刷新进度（在跑哪个工具·已调用几个·已用时），不会静默；问答卡与审批卡点选即回传，图片和文件双向收发并落进工作区；按任务开多个会话（/task、/list、/use，闲置自动新开），桌面端任何一个会话的审批/提问也能转发到飞书直接裁决；断线自愈、长任务自动续卡、崩溃后收尾半截卡片。"
+        "en": "A Feishu/Lark channel for DSH: your own self-built app over a long-lived socket, no public callback or relay. A chat is one DSH session — streaming answer cards, the thinking process on its own message, and tool progress refreshed every 10s (which tool, how many, how long) so a long turn never looks stuck. Question and approval cards are answered by tapping, images and files move both ways into the workspace, tasks get their own sessions (/task, /list, /use, auto-split when idle), and approvals or questions from any desktop session can be forwarded to the chat to decide there — with /watch to switch that forwarding on or off mid-conversation. Reconnects heal, long turns renew their card, interrupted cards are closed out after a crash.",
+        "zh": "把 DSH 接到飞书（Feishu/Lark）：自建应用、长连接直达本机，不需要公网回调。飞书私聊即一段会话——流式卡片回答、思考过程单独一条、长任务每 10 秒刷新进度（在跑哪个工具·已调用几个·已用时），不会静默；问答卡与审批卡点选即回传，图片和文件双向收发并落进工作区；按任务开多个会话（/task、/list、/use，闲置自动新开），桌面端任何一个会话的审批/提问也能转发到飞书直接裁决，`/watch` 一条命令随时开关（可只关审批、可只通知）；断线自愈、长任务自动续卡、崩溃后收尾半截卡片。"
       },
       "icon": "icon.svg",
       "author": "SeekDeepest",
       "homepage": "https://github.com/SeekDeepest/dsh-lark-bot#readme",
-      "repository": { "url": "https://github.com/SeekDeepest/dsh-lark-bot" },
+      "repository": {
+        "url": "https://github.com/SeekDeepest/dsh-lark-bot"
+      },
       "versions": [
         {
-          "version": "0.2.0",
-          "publishTimestamp": 1795834331,
+          "version": "0.3.0",
+          "publishTimestamp": 1795835432,
           "source": {
             "type": "git",
             "url": "https://github.com/SeekDeepest/dsh-lark-bot",
             "commit": "ca206dd68cc1f046fab134826d2e09745306b24a"
           },
-          "engines": { "dsh": ">=0.2.2-rc.3 <0.3.0" }
+          "engines": {
+            "dsh": ">=0.2.2-rc.3 <0.3.0"
+          }
         }
       ]
     }

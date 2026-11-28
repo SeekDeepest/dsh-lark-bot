@@ -201,7 +201,11 @@ The three defaults are security-relevant, so state them when you enable inbound:
   user's own message while the turn runs. Its only job is the one or two seconds before
   the streaming card exists; after that it duplicates the card, so a user who finds it
   noisy turns it off with `reactions: false` and loses only that brief confirmation;
-- slash commands: `/help`, `/status`, `/why`, `/new`, `/rename`, `/stop`, `/model`, `/think`.
+- slash commands: `/help`, `/status`, `/why`, `/new`, `/task`, `/list`, `/use`, `/rename`,
+  `/stop`, `/model`, `/think`, `/watch`. `/watch` is the live switch for the cross-session
+  forwarding described in §8 (`on` / `off` / `notify` / `answer` / `reset`, plus
+  `approval` and `question` per kind), so a user can silence Feishu notifications without
+  editing `cordis.patch.yml` and restarting.
   `/why` answers with live state in one line (`正在执行 read_file · 42s · 正常`); it is
   intercepted before the model, so it also works while a turn is running. `/status`
   carries the upgrade notice: `lib/update.js` asks the registry for `latest` at most
@@ -341,6 +345,14 @@ scan instead of a manual trip to the console.
   would orphan the answer already streaming into the old session. The clock is
   `lastActivityAt` in the state file, restored on start — a process-local clock would
   make every restart look like fresh activity and silently disable the feature.
+- **The forwarding switch has two layers, and only one of them is live.** `watchSettingsOf`
+  reads the `/watch` override from the channel state file first and falls back to the row
+  config (`watchAllSessions`, `watchMode`); `promptTargetOf` and both answer functions go
+  through it, so a command that wrote state while the router still read `config` would
+  report success and change nothing. `/watch reset` clears the override (`{ watch: null }`)
+  instead of writing `false`, or the profile could never take effect again. Turning the
+  switch off must not settle prompts already in flight: they stay answerable until the
+  user answers them.
 
 ## 9. How this differs from other Feishu plugins (tell the user if they ask)
 

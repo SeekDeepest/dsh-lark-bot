@@ -2955,6 +2955,7 @@ const HELP_TEXT = [
   '/stop — 中断进行中的回合',
   '/model — 看当前模型与可用模型；/model provider/model 切换',
   '/think — 看思考强度档位；/think low|medium|high 或 /think default',
+  '/watch — 转发开关：/watch on|off|notify|answer；/watch approval|question on|off',
 ].join('\n')
 
 /**
@@ -3118,9 +3119,13 @@ export async function statusText(ctx, config, chatId) {
     `目标群：${chatId || settings.defaultChatId || '(无)'}`,
     `问答：${config.questionCards === false ? '关闭' : '开启'}${pendingQuestions.size > 0 ? `（等待回答 ${pendingQuestions.size}）` : ''}`,
     `审批：${config.approvalPrompts === false ? '关闭' : '开启'}${pendingApprovals.size > 0 ? `（等待批准 ${pendingApprovals.size}）` : ''}`,
-    `转发：${config.watchAllSessions === true
-      ? `开启（${config.watchMode === 'notify' ? '只通知' : '可直接裁决'} · ${config.watchWaitForGui === false ? '桌面端不再应答' : '桌面端也可答'}）`
-      : '关闭'}`,
+    `转发：${(() => {
+      const watch = watchSettingsOf(config)
+      if (watch.allSessions !== true) return '关闭（/watch on 打开）'
+      const kinds = `${watch.approvals === false ? '不含审批' : '含审批'}/${watch.questions === false ? '不含提问' : '含提问'}`
+      const surfaces = config.watchWaitForGui === false ? '桌面端不再应答' : '桌面端也可答'
+      return `开启（${watch.mode === 'notify' ? '只通知' : '可直接裁决'} · ${kinds} · ${surfaces}）`
+    })()}`,
     `任务：${loadTasks(config).length} 个${Number(config.idleNewSessionHours) > 0
       ? ` · 静默 ${Number(config.idleNewSessionHours)} 小时自动新开`
       : ' · 静默切分关闭'}（/list）`,
@@ -3156,6 +3161,90 @@ function siblingBindingWarning(config, sessionId) {
     } catch { /* the other channel is not installed or has no state */ }
   }
   return ''
+}
+
+const WATCH_USAGE = [
+  '转发开关（随时可用，改完立即生效，重启后也记得）：',
+  '/watch — 看当前状态',
+  '/watch on — 打开：桌面端其他会话的审批/提问转发到飞书，可以直接裁决',
+  '/watch off — 关闭：桌面端自己处理，飞书不再打扰',
+  '/watch notify — 打开但只通知，裁决留在桌面端',
+  '/watch answer — 打开并允许在飞书直接裁决',
+  '/watch approval on|off — 只开关审批这一类',
+  '/watch question on|off — 只开关提问这一类',
+  '/watch reset — 丢掉这里的设置，回到配置里的默认值',
+].join('\n')
+
+/** One paragraph describing the forwarding switch, for `/watch` and `/status`. */
+export function describeWatch(config, settings, chatId) {
+  const on = settings?.allSessions === true
+  const target = String(chatId ?? '').trim() || watchChatOf(config)
+  const lines = [on
+    ? `转发：开启 · ${settings.mode === 'notify' ? '只通知（裁决留在桌面端）' : '可直接裁决'}`
+    : '转发：关闭（桌面端自己处理）']
+  if (on) {
+    lines.push(`目标群：${target || '(未确定——先给通道配置 defaultChatId)'}`)
+    lines.push(`审批：${settings.approvals === false ? '不转发' : '转发'} · 提问：${settings.questions === false ? '不转发' : '转发'}`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * `/watch` — the forwarding switch, usable mid-conversation.
+ *
+ * Toggling here writes the same state file the channel already uses, so the
+ * decision outlives a restart while the row config stays the default for a
+ * profile that never sends the command.
+ * @returns {Promise<{ text: string, changed: boolean, settings: object }>}
+ */
+export async function watchCommand(config, chatId, args) {
+  const parts = String(args ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean)
+  const [head, tail] = parts
+  const current = watchSettingsOf(config)
+  const isOn = ['on', '开', 'open', 'start', '开启']
+  const isOff = ['off', '关', 'close', 'stop', '关闭']
+
+  const apply = (patch, note = '') => {
+    const settings = setWatchSettings(config, patch)
+    const pending = pendingApprovals.size + pendingQuestions.size
+    const tailNote = settings.allSessions && pending > 0
+      ? `\n已经发出的 ${pending} 个请求仍然可以在卡片上点。`
+      : ''
+    return { changed: true, settings, text: `${describeWatch(config, settings, chatId)}${tailNote}${note}` }
+  }
+
+  if (!head) {
+    return { changed: false, settings: current, text: `${describeWatch(config, current, chatId)}\n\n${WATCH_USAGE}` }
+  }
+  if (isOn.includes(head)) return apply({ allSessions: true })
+  if (isOff.includes(head)) return apply({ allSessions: false })
+  if (head === 'notify' || head === '通知') {
+    return apply({ allSessions: true, mode: 'notify' }, '\n只通知：飞书会告诉你哪个会话在等，但不会替你做决定。')
+  }
+  if (['answer', 'ask', 'take', '裁决', 'answerable'].includes(head)) {
+    return apply({ allSessions: true, mode: 'answer' }, '\n可以直接裁决：点卡片上的按钮，或在聊天里回复 1 / 2。')
+  }
+  if (['reset', 'default', '默认', '恢复'].includes(head)) {
+    // Clearing the override (rather than writing "off") is what makes the row
+    // config authoritative again — an explicit `false` would outlive a later
+    // `watchAllSessions: true` in the profile.
+    writeChannelState(config, { watch: null })
+    const settings = watchSettingsOf(config)
+    return { changed: true, settings, text: `${describeWatch(config, settings, chatId)}\n已恢复成配置里的默认值。` }
+  }
+  if (['approval', 'approvals', '审批', 'approve'].includes(head)) {
+    if (!tail) return { changed: false, settings: current, text: `审批转发：${current.approvals ? '开' : '关'}。用法：/watch approval on|off` }
+    if (isOn.includes(tail)) return apply({ allSessions: true, approvals: true }, '\n审批会转发到飞书。')
+    if (isOff.includes(tail)) return apply({ approvals: false }, '\n审批不再转到飞书，提问仍然转发。')
+    return { changed: false, settings: current, text: '用法：/watch approval on|off' }
+  }
+  if (['question', 'questions', '提问', 'ask'].includes(head)) {
+    if (!tail) return { changed: false, settings: current, text: `提问转发：${current.questions ? '开' : '关'}。用法：/watch question on|off` }
+    if (isOn.includes(tail)) return apply({ allSessions: true, questions: true }, '\n问答卡会转发到飞书。')
+    if (isOff.includes(tail)) return apply({ questions: false }, '\n提问不再转到飞书，审批仍然转发。')
+    return { changed: false, settings: current, text: '用法：/watch question on|off' }
+  }
+  return { changed: false, settings: current, text: `没看懂「${head}」。\n\n${WATCH_USAGE}` }
 }
 
 /**
@@ -3289,6 +3378,17 @@ export async function handleSlashCommand(ctx, config, { name, args, chatId, send
     case 'think': {
       await reply(await thinkCommand(ctx, config, args))
       log('think', { args: args || '(show)' })
+      return true
+    }
+
+    case 'watch':
+    case 'notify':
+    case 'forward': {
+      // Answered before the model, like /status: the switch must work while a turn
+      // is running, because that is exactly when a prompt is waiting.
+      const result = await watchCommand(config, chatId, args)
+      await reply(result.text)
+      log(result.changed ? 'changed' : 'show', { args: args || '(show)' })
       return true
     }
 
@@ -4104,17 +4204,61 @@ export function watchChatOf(config) {
 }
 
 /**
+ * The forwarding switch as it stands *now*: the `/watch` runtime override first,
+ * then the row config.
+ *
+ * The override lives in the channel state file rather than in memory because
+ * "turn notifications off for a while" must survive a restart; the row config
+ * keeps working as the default for a profile that never sends `/watch`.
+ * @returns {{ allSessions: boolean, mode: 'answer' | 'notify', approvals: boolean, questions: boolean }}
+ */
+export function watchSettingsOf(config) {
+  const base = {
+    allSessions: config?.watchAllSessions === true,
+    mode: config?.watchMode === 'notify' ? 'notify' : 'answer',
+    approvals: true,
+    questions: true,
+  }
+  const stored = readChannelState(config).watch
+  if (!stored || typeof stored !== 'object') return base
+  return {
+    allSessions: typeof stored.allSessions === 'boolean' ? stored.allSessions : base.allSessions,
+    mode: stored.mode === 'notify' || stored.mode === 'answer' ? stored.mode : base.mode,
+    approvals: typeof stored.approvals === 'boolean' ? stored.approvals : base.approvals,
+    questions: typeof stored.questions === 'boolean' ? stored.questions : base.questions,
+  }
+}
+
+/**
+ * Persist one `/watch` change and return the effective settings.
+ * @param {'approval' | 'question'} kind the prompt kind being toggled, if any
+ */
+export function setWatchSettings(config, patch) {
+  const next = { ...watchSettingsOf(config), ...patch }
+  writeChannelState(config, { watch: next })
+  return next
+}
+
+/**
  * Where this session's approvals and questions should be asked.
  *
  * `foreign` marks a session the channel does not own (desktop GUI): the prompt is
  * forwarded to the watched chat, but the session that raised it must keep working,
  * so its own answering surface stays in the race.
+ *
+ * `kind` is what lets `/watch approval off` silence approvals without also
+ * silencing questions — the two are separate switches on the same chat.
+ * @param {'approval' | 'question'} kind
  * @returns {{ chatId: string, foreign: boolean }}
  */
-export function promptTargetOf(config, sessionId) {
+export function promptTargetOf(config, sessionId, kind = 'question') {
   const owned = sessionId ? questionChatOf(config, sessionId) : ''
   if (owned) return { chatId: owned, foreign: false }
-  if (config?.watchAllSessions !== true) return { chatId: '', foreign: false }
+  const watch = watchSettingsOf(config)
+  if (watch.allSessions !== true) return { chatId: '', foreign: false }
+  if (kind === 'approval' ? watch.approvals === false : watch.questions === false) {
+    return { chatId: '', foreign: false }
+  }
   return { chatId: watchChatOf(config), foreign: true }
 }
 
@@ -4523,7 +4667,8 @@ function finishApproval(config, pending, outcome) {
 export async function answerApproval(ctx, config, request, next) {
   if (config.approvalPrompts === false) return await next()
   const sessionId = String(request?.agent?.id ?? '')
-  const target = promptTargetOf(config, sessionId)
+  const target = promptTargetOf(config, sessionId, 'approval')
+  const watch = watchSettingsOf(config)
   const { chatId } = target
   if (!sessionId || !chatId) return await next()
   if (pendingApprovals.has(sessionId)) return await next()
@@ -4543,7 +4688,7 @@ export async function answerApproval(ctx, config, request, next) {
   const waitMs = target.foreign ? 0 : timeoutMs
   const source = target.foreign ? sessionLabelOf(ctx, request?.agent) : ''
 
-  if (target.foreign && config.watchMode === 'notify') {
+  if (target.foreign && watch.mode === 'notify') {
     const notice = [
       `⏳「${source}」在等你批准一次工具调用`,
       `工具：${toolName}`,
@@ -4663,7 +4808,8 @@ export function consumeApprovalTextAnswer(ctx, config, { chatId, senderId, text 
 
 export async function answerUserQuestion(ctx, config, request, next) {
   const sessionId = String(request?.agent?.id ?? '')
-  const target = promptTargetOf(config, sessionId)
+  const target = promptTargetOf(config, sessionId, 'question')
+  const watch = watchSettingsOf(config)
   const { chatId } = target
   if (!sessionId || !chatId) return await next()
   const questions = normalizeQuestions(request?.questions)
@@ -4675,7 +4821,7 @@ export async function answerUserQuestion(ctx, config, request, next) {
 
   // A forwarded question is still one question: with no card to answer it, say what
   // is waiting and let the session's own surface take it.
-  if (target.foreign && (config.watchMode === 'notify' || config.questionCards === false)) {
+  if (target.foreign && (watch.mode === 'notify' || config.questionCards === false)) {
     const notice = [`⏳「${source}」在等你回答一个问题`, String(questions[0]?.question ?? '').trim()]
     if (questions.length > 1) notice.push(`（共 ${questions.length} 题）`)
     notice.push('', '请在 DSH 桌面端回答。')
