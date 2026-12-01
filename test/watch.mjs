@@ -34,6 +34,7 @@ assert.deepEqual(watchSettingsOf(config), {
   mode: 'answer',
   approvals: true,
   questions: true,
+  done: false,
 })
 
 // 2. The row config is the default: a profile that never sends `/watch` behaves
@@ -43,6 +44,7 @@ assert.deepEqual(watchSettingsOf({ ...config, watchAllSessions: true, watchMode:
   mode: 'notify',
   approvals: true,
   questions: true,
+  done: false,
 })
 
 // 3. What `/watch` wrote wins over the row config, including "off" over "on".

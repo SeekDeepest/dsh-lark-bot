@@ -204,8 +204,8 @@ The three defaults are security-relevant, so state them when you enable inbound:
 - slash commands: `/help`, `/status`, `/why`, `/new`, `/task`, `/list`, `/use`, `/rename`,
   `/stop`, `/model`, `/think`, `/watch`. `/watch` is the live switch for the cross-session
   forwarding described in §8 (`on` / `off` / `notify` / `answer` / `reset`, plus
-  `approval` and `question` per kind), so a user can silence Feishu notifications without
-  editing `cordis.patch.yml` and restarting.
+  `approval`, `question` and `done` per kind), so a user can silence Feishu notifications
+  without editing `cordis.patch.yml` and restarting.
   `/why` answers with live state in one line (`正在执行 read_file · 42s · 正常`); it is
   intercepted before the model, so it also works while a turn is running. `/status`
   carries the upgrade notice: `lib/update.js` asks the registry for `latest` at most
@@ -353,6 +353,17 @@ scan instead of a manual trip to the console.
   instead of writing `false`, or the profile could never take effect again. Turning the
   switch off must not settle prompts already in flight: they stay answerable until the
   user answers them.
+- **A completion notice is about a turn, and only the turns worth hearing about.**
+  `observeFinish` reads the same `session/event` feed as the card writer, keeps a small
+  bounded per-session track (start time, last answer line, tool count), and posts once at
+  `turn/end`. It skips four cases on purpose: the chat's own session (its answer already
+  streamed into a card, so a second "done" is a duplicate), `header.origin === 'subagent'`
+  (one delegated parent turn finishes many child turns — a flood), `reason.kind ===
+  'aborted'` (the person who cancelled is at the machine), and the switch being off. It is
+  gated by `watchSettingsOf().done`, which is its own key: `/watch off` silences forwarded
+  prompts but leaves completion notices alone, because a quiet desktop session still
+  finishes at some point. Do not move the notice onto the card path: `finalizeTurn` only
+  runs for the session the chat owns, which is exactly the one that must stay silent.
 
 ## 9. How this differs from other Feishu plugins (tell the user if they ask)
 

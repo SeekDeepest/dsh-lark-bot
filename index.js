@@ -109,6 +109,8 @@ export const Config = z.object({
   idleNewSessionHours: z.number().default(0)
     .description('Start a new session when the chat comes back after this many quiet hours, so a new task does not inherit yesterday\'s context. 0 keeps one conversation until /new or /task.'),
   taskHistoryLimit: z.number().default(10).description('How many task sessions /list shows and /use can switch back to.'),
+  notifyOnFinish: z.boolean().default(false)
+    .description('Post one short notice to the watched chat when a session the channel does not own finishes a turn — you can walk away from the desktop and still hear that the work is done. Toggle at runtime with /watch done on|off.'),
   thinking: z.boolean().default(true).description('Show the native thinking process (reasoning and tool calls) during a turn.'),
   thinkingHidden: z.boolean().default(false).description('Hide the thinking process once the turn finishes.'),
   reactions: z.boolean().default(true).description('Acknowledge an inbound message with a reaction while the turn runs.'),
@@ -1173,6 +1175,124 @@ export function observeSessionEvent(ctx, config, session, event) {
       : undefined)
     void finalizeTurn(ctx, config, target, data.turn, data.reason)
   }
+}
+
+// Completion notices: one per finished turn, for sessions this chat does not own.
+// Bounded because a long-lived process sees every session the app creates.
+const FINISH_TRACK = new Map()
+const FINISH_TRACK_CAP = 64
+const FINISH_PREVIEW_CHARS = 120
+
+function finishTrackOf(sessionId) {
+  let track = FINISH_TRACK.get(sessionId)
+  if (track) return track
+  track = { at: 0, text: '', steps: 0 }
+  FINISH_TRACK.set(sessionId, track)
+  if (FINISH_TRACK.size > FINISH_TRACK_CAP) FINISH_TRACK.delete(FINISH_TRACK.keys().next().value)
+  return track
+}
+
+/** `42 秒` / `2 分 15 秒` / `1 小时 03 分`. */
+export function formatDuration(ms) {
+  const seconds = Math.max(0, Math.round((Number(ms) || 0) / 1000))
+  if (seconds < 60) return `${seconds} 秒`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${minutes} 分 ${String(seconds % 60).padStart(2, '0')} 秒`
+  return `${Math.floor(minutes / 60)} 小时 ${String(minutes % 60).padStart(2, '0')} 分`
+}
+
+/** First readable line of the final answer, with markdown syntax stripped. */
+export function finishSummaryOf(text, limit = FINISH_PREVIEW_CHARS) {
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const line = raw
+      .replace(/^#{1,6}\s*/, '')
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/^>\s*/, '')
+      .replace(/^[-*+]\s+/, '')
+      .replace(/^```.*$/, '')
+      .replace(/[*_`~]+/g, '')
+      .trim()
+    if (!line || /^[-|:\s]+$/.test(line)) continue
+    return line.length > limit ? `${line.slice(0, limit)}…` : line
+  }
+  return ''
+}
+
+/**
+ * The one message a finished turn earns: what it was, what came out, how long.
+ *
+ * Terse on purpose — this arrives on a phone, and the point is "it is done", not
+ * a second copy of the answer.
+ */
+export function finishNoticeText({ title, text, error, durationMs, steps = 0, sessionId = '' } = {}) {
+  const name = String(title ?? '').trim() || '未命名会话'
+  const lines = [error ? `⚠️ 出错：${name}` : `✅ 完成：${name}`]
+  const summary = finishSummaryOf(text)
+  if (summary) lines.push(summary)
+  const meta = [formatDuration(durationMs)]
+  if (Number(steps) > 0) meta.push(`${Number(steps)} 步`)
+  const short = String(sessionId ?? '').replace(/^session-/, '').slice(0, 8)
+  if (short) meta.push(short)
+  lines.push(`· ${meta.join(' · ')}`)
+  return lines.join('\n')
+}
+
+/**
+ * Post a completion notice for a session this chat does not own.
+ *
+ * The chat's own session is skipped: its answer already streamed into a card, so
+ * a second "done" would be noise. Subagent children are skipped because one
+ * delegated parent turn finishes many child turns, and a cancel is skipped
+ * because the person who cancelled is standing at the machine.
+ */
+export function observeFinish(ctx, config, session, event) {
+  const sessionId = session?.id
+  const type = event?.type
+  if (!sessionId || !type) return false
+  const track = finishTrackOf(sessionId)
+  if (type === 'turn/start') {
+    track.at = Date.now()
+    track.text = ''
+    track.steps = 0
+    return false
+  }
+  if (type === 'assistant/message') {
+    const text = textOfMessage(event.data?.message)
+    if (text.trim()) track.text = text
+    return false
+  }
+  if (type === 'tool/call') {
+    track.steps += 1
+    return false
+  }
+  if (type !== 'turn/end') return false
+  const reason = event?.data?.reason ?? {}
+  const durationMs = track.at > 0 ? Date.now() - track.at : 0
+  const text = track.text
+  const steps = track.steps
+  track.at = 0
+  track.text = ''
+  track.steps = 0
+  if (reason.kind === 'aborted') return false
+  if (session?.header?.origin === 'subagent') return false
+  if (sessionId === activeSessionId(config)) return false
+  if (CHAT_MEMORY.get(sessionId)) return false
+  if (watchSettingsOf(config).done !== true) return false
+  const chatId = watchChatOf(config)
+  if (!chatId) return false
+  const notice = finishNoticeText({
+    title: sessionTitleOf(ctx, session),
+    text,
+    error: reason.kind === 'error',
+    durationMs,
+    steps,
+    sessionId,
+  })
+  void sendChannelText(config, chatId, notice)
+    .then(() => logInbound(config, { event: 'finish', result: 'notified', sessionId, chatId, ms: durationMs }))
+    .catch((error) => logInbound(config, { event: 'finish', result: 'error', sessionId, reason: errorText(error) }))
+  return true
 }
 
 /** Live stream feed: typewriter updates inside the current turn's card. */
@@ -2955,7 +3075,7 @@ const HELP_TEXT = [
   '/stop — 中断进行中的回合',
   '/model — 看当前模型与可用模型；/model provider/model 切换',
   '/think — 看思考强度档位；/think low|medium|high 或 /think default',
-  '/watch — 转发开关：/watch on|off|notify|answer；/watch approval|question on|off',
+  '/watch — 转发开关：/watch on|off|notify|answer；/watch approval|question|done on|off',
 ].join('\n')
 
 /**
@@ -3126,6 +3246,7 @@ export async function statusText(ctx, config, chatId) {
       const surfaces = config.watchWaitForGui === false ? '桌面端不再应答' : '桌面端也可答'
       return `开启（${watch.mode === 'notify' ? '只通知' : '可直接裁决'} · ${kinds} · ${surfaces}）`
     })()}`,
+    `完成通知：${watchSettingsOf(config).done === true ? '开 · /watch done off 关闭' : '关 · /watch done on 打开'}`,
     `任务：${loadTasks(config).length} 个${Number(config.idleNewSessionHours) > 0
       ? ` · 静默 ${Number(config.idleNewSessionHours)} 小时自动新开`
       : ' · 静默切分关闭'}（/list）`,
@@ -3172,6 +3293,7 @@ const WATCH_USAGE = [
   '/watch answer — 打开并允许在飞书直接裁决',
   '/watch approval on|off — 只开关审批这一类',
   '/watch question on|off — 只开关提问这一类',
+  '/watch done on|off — 完成通知：别的会话做完一轮时推一条消息',
   '/watch reset — 丢掉这里的设置，回到配置里的默认值',
 ].join('\n')
 
@@ -3186,6 +3308,8 @@ export function describeWatch(config, settings, chatId) {
     lines.push(`目标群：${target || '(未确定——先给通道配置 defaultChatId)'}`)
     lines.push(`审批：${settings.approvals === false ? '不转发' : '转发'} · 提问：${settings.questions === false ? '不转发' : '转发'}`)
   }
+  // Independent of the prompt switch: a quiet desktop session still finishes.
+  lines.push(`完成通知：${settings.done === true ? '开（每轮做完推一条）' : '关'}`)
   return lines.join('\n')
 }
 
@@ -3243,6 +3367,12 @@ export async function watchCommand(config, chatId, args) {
     if (isOn.includes(tail)) return apply({ allSessions: true, questions: true }, '\n问答卡会转发到飞书。')
     if (isOff.includes(tail)) return apply({ questions: false }, '\n提问不再转到飞书，审批仍然转发。')
     return { changed: false, settings: current, text: '用法：/watch question on|off' }
+  }
+  if (['done', 'finish', 'finished', '完成', '做完'].includes(head)) {
+    if (!tail) return { changed: false, settings: current, text: `完成通知：${current.done ? '开' : '关'}。用法：/watch done on|off` }
+    if (isOn.includes(tail)) return apply({ done: true }, '\n以后别的会话每做完一轮，这里会收到一条「完成」消息。')
+    if (isOff.includes(tail)) return apply({ done: false }, '\n完成通知已关，不再推「完成」消息。')
+    return { changed: false, settings: current, text: '用法：/watch done on|off' }
   }
   return { changed: false, settings: current, text: `没看懂「${head}」。\n\n${WATCH_USAGE}` }
 }
@@ -4210,7 +4340,7 @@ export function watchChatOf(config) {
  * The override lives in the channel state file rather than in memory because
  * "turn notifications off for a while" must survive a restart; the row config
  * keeps working as the default for a profile that never sends `/watch`.
- * @returns {{ allSessions: boolean, mode: 'answer' | 'notify', approvals: boolean, questions: boolean }}
+ * @returns {{ allSessions: boolean, mode: 'answer' | 'notify', approvals: boolean, questions: boolean, done: boolean }}
  */
 export function watchSettingsOf(config) {
   const base = {
@@ -4218,6 +4348,9 @@ export function watchSettingsOf(config) {
     mode: config?.watchMode === 'notify' ? 'notify' : 'answer',
     approvals: true,
     questions: true,
+    // Completion notices are their own switch: they are useful even when prompt
+    // forwarding is off (a quiet desktop session still finishes at some point).
+    done: config?.notifyOnFinish === true,
   }
   const stored = readChannelState(config).watch
   if (!stored || typeof stored !== 'object') return base
@@ -4226,6 +4359,7 @@ export function watchSettingsOf(config) {
     mode: stored.mode === 'notify' || stored.mode === 'answer' ? stored.mode : base.mode,
     approvals: typeof stored.approvals === 'boolean' ? stored.approvals : base.approvals,
     questions: typeof stored.questions === 'boolean' ? stored.questions : base.questions,
+    done: typeof stored.done === 'boolean' ? stored.done : base.done,
   }
 }
 
@@ -5127,6 +5261,8 @@ function startInbound(ctx, config) {
       const offSessionEvent = scoped.on?.('session/event', (session, event) => {
         if (event?.type === 'turn/start') watchAgentStreams(scoped.agents?.get?.(session?.id), channelRuntime)
         observeSessionEvent(scoped, config, session, event)
+        // Sessions this chat does not own still need to say when they are done.
+        observeFinish(scoped, config, session, event)
       })
 
       // Messages typed elsewhere (desktop GUI) are not visible in Feishu unless
